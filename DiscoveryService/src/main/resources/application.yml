@@ -1,0 +1,34 @@
+server:
+  port: 8761
+
+spring:
+  application:
+    name: discovery-service
+
+eureka:
+  instance:
+    hostname: localhost
+  client:
+    # Server đơn lẻ: không tự đăng ký vào chính nó
+    registerWithEureka: false
+    fetchRegistry: false
+  server:
+    # Chỉ dùng cho dev: instance chết bị loại nhanh để dễ thấy hiệu ứng khi test.
+    # Production nên để mặc định (self-preservation bật).
+    enable-self-preservation: false
+    eviction-interval-timer-in-ms: 5000
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics, prometheus
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    tags:
+      application: ${spring.application.name}       # gắn nhãn để Grafana lọc theo service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true                  # cần để tính p95/p99

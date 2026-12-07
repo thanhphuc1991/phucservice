@@ -36,7 +36,7 @@ public class PaymentCommandService {
 
         log.info("Processing payment — orderId={}", event.orderId());
 
-        // Idempotency check
+        // Idempotency theo trạng thái: đã có payment cho order này thì bỏ qua
         boolean alreadyProcessed = paymentRepository
                 .findByOrderId(event.orderId())
                 .isPresent();
@@ -80,8 +80,15 @@ public class PaymentCommandService {
 
     @KafkaListener(topics = "shipment.failed", groupId = "payment-service-group")
     public void onShipmentFailed(ShipmentStartedEvent event) {
+        if (event.success()) {
+            log.debug("Shipment succeeded, no refund needed — orderId={}", event.orderId());
+            return;
+        }
+
         log.info("Refunding payment — orderId={}", event.orderId());
 
+        // Chỉ hoàn tiền payment đang COMPLETED. Sau khi hoàn thì status = REFUNDED,
+        // nên event trùng lần 2 sẽ không hoàn tiền thêm lần nữa.
         paymentRepository.findByOrderId(event.orderId())
                 .filter(p -> p.getStatus() == PaymentStatus.COMPLETED)
                 .ifPresentOrElse(
@@ -90,10 +97,7 @@ public class PaymentCommandService {
                             paymentRepository.save(payment);
 
                             kafkaTemplate.send("payment.refunded", event.orderId(),
-                                    new PaymentRefundedEvent(
-                                            event.orderId(),
-                                            payment.getId()
-                                    )
+                                    PaymentRefundedEvent.of(event.orderId(), payment.getId())
                             );
                             log.info("Payment REFUNDED — orderId={}", event.orderId());
                         },

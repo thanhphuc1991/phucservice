@@ -33,10 +33,16 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info,metrics, prometheus
   endpoint:
     health:
       show-details: always
+  metrics:
+    tags:
+      application: ${spring.application.name}       # gắn nhãn để Grafana lọc theo service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true                  # cần để tính p95/p99
   tracing:
     sampling:
       probability: 1.0    # trace 100% request (production dùng 0.1)

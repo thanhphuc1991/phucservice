@@ -45,17 +45,20 @@ services:
   order-service:
     image: phucservice/order-service:latest
     pull_policy: never
-    container_name: order-service
+#    container_name: order-service
     restart: on-failure
-    ports:
-      - "8081:8081"
+    expose:
+      - "8081"
     environment:
       SPRING_PROFILES_ACTIVE: docker
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+      EUREKA_URL: http://discovery-service:8761/eureka/
     depends_on:
       kafka:
         condition: service_healthy
+      discovery-service: # 4. THÊM
+        condition: service_started
     networks:
       - phucservice-network
     healthcheck:
@@ -142,5 +145,52 @@ services:
       - "4318:4318"
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
+    networks:
+      - phucservice-network
+
+  gateway-service:
+    image: phucservice/gateway-service:latest
+    pull_policy: never
+    container_name: gateway-service
+    restart: on-failure
+    ports:
+      - "8000:8000"
+    environment:
+      EUREKA_URL: http://discovery-service:8761/eureka/
+      OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+    depends_on:
+      - discovery-service
+      - order-service
+    networks:
+      - phucservice-network
+
+  discovery-service:
+    image: phucservice/discovery-service:latest
+    pull_policy: never
+    container_name: discovery-service
+    restart: on-failure
+    ports:
+      - "8761:8761"
+    networks:
+      - phucservice-network
+
+  prometheus:
+    build: ./observability/prometheus
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - phucservice-network
+
+  grafana:
+    build: ./observability/grafana
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin      # chỉ dùng cho dev
+    depends_on:
+      - prometheus
     networks:
       - phucservice-network

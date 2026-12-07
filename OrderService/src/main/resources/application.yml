@@ -1,3 +1,15 @@
+eureka:
+  client:
+    serviceUrl:
+      defaultZone: ${EUREKA_URL:http://localhost:8761/eureka/}
+    healthcheck:
+      enabled: true          # trạng thái trên Eureka theo /actuator/health
+  instance:
+    prefer-ip-address: true  # đăng ký bằng IP, tránh lỗi phân giải hostname trong Docker
+    instance-id: ${spring.application.name}:${spring.cloud.client.ip-address}:${server.port}
+    # Chỉ dùng cho dev: phát hiện instance chết nhanh (mặc định 30s/90s)
+    lease-renewal-interval-in-seconds: 5
+    lease-expiration-duration-in-seconds: 10
 server:
   port: 8081
 
@@ -41,10 +53,16 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info,metrics, prometheus
   endpoint:
     health:
       show-details: always
+  metrics:
+    tags:
+      application: ${spring.application.name}       # gắn nhãn để Grafana lọc theo service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true                  # cần để tính p95/p99
   tracing:
     sampling:
       probability: 1.0    # trace 100% request (production dùng 0.1)
@@ -99,9 +117,17 @@ resilience4j:
           - org.apache.kafka.common.errors.RetriableException
           - java.io.IOException
         ignoreExceptions:
+          - java.lang.IllegalArgumentException
           - com.phuchoccode.OrderService.domain.exception.OrderDomainException
+          - org.springframework.web.server.ResponseStatusException
 
   timelimiter:
     instances:
       inventoryService:
-        timeoutDuration: 3s
+        timeoutDuration: 5s
+
+  bulkhead:
+    instances:
+      orderService:
+        maxConcurrentCalls: 10
+        maxWaitDuration: 100ms

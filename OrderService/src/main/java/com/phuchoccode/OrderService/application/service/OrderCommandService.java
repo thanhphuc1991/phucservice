@@ -10,8 +10,7 @@ import com.phuchoccode.OrderService.domain.port.outbound.OrderEventPublisherPort
 import com.phuchoccode.OrderService.domain.port.outbound.OrderRepositoryPort;
 import com.phuchoccode.OrderService.domain.valueobject.*;
 import com.phuchoccode.OrderService.request.CreateOrderRequest;
-import io.micrometer.observation.Observation;
-import io.micrometer.observation.ObservationRegistry;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -21,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 @Service
@@ -30,48 +30,44 @@ public class OrderCommandService implements CreateOrderUseCase, HandleSagaEventU
 
     private final OrderRepositoryPort orderRepository;
     private final OrderEventPublisherPort eventPublisher;
-    private final ObservationRegistry observationRegistry;
+    private final MeterRegistry meterRegistry;
 
     // ─── CreateOrderUseCase ───────────────────────────────────
 
     @Override
     @Transactional
     public OrderAggregate createOrder(CreateOrderRequest request) {
+        List<String> violations = Stream.of(
+                        request.customerId() == null || request.customerId().isBlank()
+                                ? "customerId required" : null,
+                        request.productId() == null || request.productId().isBlank()
+                                ? "productId required" : null,
+                        request.quantity() <= 0
+                                ? "quantity must > 0" : null,
+                        request.totalAmount() <= 0
+                                ? "amount must > 0" : null
+                )
+                .filter(Objects::nonNull)
+                .toList();
 
-        // Tạo custom span để track thời gian tạo order
-        return Observation.createNotStarted("order.create", observationRegistry)
-                .lowCardinalityKeyValue("customerId", request.customerId())
-                .observe(() -> {
-                    List<String> violations = Stream.of(
-                                    request.customerId() == null || request.customerId().isBlank()
-                                            ? "customerId required" : null,
-                                    request.productId() == null || request.productId().isBlank()
-                                            ? "productId required" : null,
-                                    request.quantity() <= 0
-                                            ? "quantity must > 0" : null,
-                                    request.totalAmount() <= 0
-                                            ? "amount must > 0" : null
-                            )
-                            .filter(Objects::nonNull)
-                            .toList();
+        if (!violations.isEmpty()) {
+            throw new IllegalArgumentException(String.join(", ", violations));
+        }
 
-                    if (!violations.isEmpty()) {
-                        throw new IllegalArgumentException(String.join(", ", violations));
-                    }
+        var customerId = CustomerId.of(request.customerId());
+        var productId  = ProductId.of(request.productId());
+        var unitPrice  = Money.of(request.totalAmount() / request.quantity());
+        var item       = new OrderItem(productId, request.quantity(), unitPrice);
+        var order      = OrderAggregate.create(customerId, List.of(item));
+        order.startInventoryReserving();
 
-                    var customerId = CustomerId.of(request.customerId());
-                    var productId  = ProductId.of(request.productId());
-                    var unitPrice  = Money.of(request.totalAmount() / request.quantity());
-                    var item       = new OrderItem(productId, request.quantity(), unitPrice);
-                    var order      = OrderAggregate.create(customerId, List.of(item));
-                    order.startInventoryReserving();
+        orderRepository.save(order);
+        eventPublisher.publish(order.pullDomainEvents());
 
-                    orderRepository.save(order);
-                    eventPublisher.publish(order.pullDomainEvents());
+        meterRegistry.counter("orders.created").increment();
 
-                    log.info("Saga started — orderId={}", order.orderId().value());
-                    return order;
-                });
+        log.info("Saga started — orderId={}", order.orderId().value());
+        return order;
     }
 
     @Override
@@ -82,30 +78,42 @@ public class OrderCommandService implements CreateOrderUseCase, HandleSagaEventU
     // ─── HandleSagaEventUseCase ───────────────────────────────
 
     @Override
+    @Transactional
     @KafkaListener(topics = "inventory.reserved", groupId = "order-service-group")
     public void onInventoryReserved(InventoryReservedEvent event) {
         handleEvent(event);
     }
 
     @Override
+    @Transactional
+    @KafkaListener(topics = "inventory.failed", groupId = "order-service-group")
+    public void onInventoryFailed(InventoryReservedEvent event) {
+        handleEvent(event);
+    }
+
+    @Override
+    @Transactional
     @KafkaListener(topics = "payment.processed", groupId = "order-service-group")
     public void onPaymentProcessed(PaymentProcessedEvent event) {
         handleEvent(event);
     }
 
     @Override
+    @Transactional
     @KafkaListener(topics = "payment.failed", groupId = "order-service-group")
     public void onPaymentFailed(PaymentProcessedEvent event) {
         handleEvent(event);
     }
 
     @Override
+    @Transactional
     @KafkaListener(topics = "shipment.started", groupId = "order-service-group")
     public void onShipmentStarted(ShipmentStartedEvent event) {
         handleEvent(event);
     }
 
     @Override
+    @Transactional
     @KafkaListener(topics = "shipment.failed", groupId = "order-service-group")
     public void onShipmentFailed(ShipmentStartedEvent event) {
         handleEvent(event);
@@ -117,29 +125,22 @@ public class OrderCommandService implements CreateOrderUseCase, HandleSagaEventU
         try {
             switch (event) {
                 case InventoryReservedEvent e when !e.reserved() ->
-                        cancelOrder(e.orderId(), "INVENTORY", "Inventory unavailable");
+                        cancelOrder(e.orderId(), "INVENTORY", e.failureReason());
 
                 case InventoryReservedEvent e ->
-                        log.info("Inventory reserved OK — orderId={}", e.orderId());
+                        advance(e.orderId(), OrderAggregate::startPaymentProcessing);
 
                 case PaymentProcessedEvent e when !e.success() ->
                         cancelOrder(e.orderId(), "PAYMENT", e.failureReason());
 
                 case PaymentProcessedEvent e ->
-                        log.info("Payment processed OK — orderId={}", e.orderId());
+                        advance(e.orderId(), OrderAggregate::startShipmentProcessing);
 
                 case ShipmentStartedEvent e when !e.success() ->
                         cancelOrder(e.orderId(), "SHIPMENT", e.failureReason());
 
-                case ShipmentStartedEvent e -> {
-                    orderRepository.findById(OrderId.of(e.orderId()))
-                            .ifPresent(order -> {
-                                order.complete();
-                                orderRepository.save(order);
-                                eventPublisher.publish(order.pullDomainEvents());
-                                log.info("Saga COMPLETED — orderId={}", e.orderId());
-                            });
-                }
+                case ShipmentStartedEvent e ->
+                        advance(e.orderId(), OrderAggregate::complete);
 
                 case OrderCreatedEvent e ->
                         log.debug("OrderCreatedEvent — orderId={}", e.orderId());
@@ -154,15 +155,27 @@ public class OrderCommandService implements CreateOrderUseCase, HandleSagaEventU
                         log.info("InventoryReleased — orderId={}", e.orderId());
             }
         } catch (IllegalStateTransitionException ex) {
-            // Event đến trễ hoặc duplicate — log và bỏ qua
-            log.warn("Invalid state transition — skipping event: {}, reason: {}",
+            // Event đến trễ hoặc trùng lặp: bỏ qua, không làm hỏng trạng thái order
+            log.warn("Invalid state transition — skipping {}: {}",
                     event.getClass().getSimpleName(), ex.getMessage());
         }
     }
 
-    // ─── Private helper ───────────────────────────────────────
+    // ─── Helpers ──────────────────────────────────────────────
 
-    @Transactional    // ← cancel + outbox trong cùng 1 transaction
+    private void advance(String orderId, Consumer<OrderAggregate> step) {
+        orderRepository.findById(OrderId.of(orderId)).ifPresent(order -> {
+            step.accept(order);
+            orderRepository.save(order);
+            eventPublisher.publish(order.pullDomainEvents());
+
+            if (order.status() == OrderStatus.COMPLETED) {
+                meterRegistry.counter("saga.completed").increment();
+            }
+            log.info("Order {} → {}", orderId, order.status());
+        });
+    }
+
     private void cancelOrder(String orderId, String failedStep, String reason) {
         orderRepository.findById(OrderId.of(orderId))
                 .filter(o -> o.status() != OrderStatus.CANCELLED)
@@ -170,6 +183,9 @@ public class OrderCommandService implements CreateOrderUseCase, HandleSagaEventU
                     order.cancel(reason, failedStep);
                     orderRepository.save(order);
                     eventPublisher.publish(order.pullDomainEvents());
+
+                    meterRegistry.counter("saga.cancelled", "step", failedStep).increment();
+
                     log.warn("Saga CANCELLED — orderId={}, step={}", orderId, failedStep);
                 });
     }

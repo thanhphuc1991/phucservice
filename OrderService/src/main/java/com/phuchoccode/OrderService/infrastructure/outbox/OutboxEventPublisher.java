@@ -1,6 +1,6 @@
 package com.phuchoccode.OrderService.infrastructure.outbox;
 
-import com.fasterxml.jackson.databind.ObjectMapper;    // ← fix import
+import com.phuchoccode.OrderService.domain.event.OrderCompletedEvent;
 import com.phuchoccode.OrderService.domain.event.OrderDomainEvent;
 import com.phuchoccode.OrderService.domain.port.outbound.OrderEventPublisherPort;
 import com.phuchoccode.OrderService.infrastructure.persistence.entity.OutboxEvent;
@@ -10,6 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 import java.util.UUID;
@@ -31,21 +32,23 @@ public class OutboxEventPublisher implements OrderEventPublisherPort {
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void publish(OrderDomainEvent event) {
+        if (event instanceof OrderCompletedEvent) {
+            log.info("Order {} completed — eventId={} (không publish lên Kafka)",
+                    event.orderId(), event.eventId());
+            return;
+        }
         try {
             String payload = objectMapper.writeValueAsString(event);
 
-            var outboxEvent = new OutboxEvent(
-                    UUID.randomUUID().toString(),  // outboxEvent ID — khác với eventId
+            outboxRepository.save(new OutboxEvent(
+                    UUID.randomUUID().toString(),
                     event.orderId(),
                     "Order",
                     event.getClass().getSimpleName(),
                     payload
-            );
-
-            outboxRepository.save(outboxEvent);
+            ));
             log.info("Saved to outbox — eventType={}, orderId={}, eventId={}",
                     event.getClass().getSimpleName(), event.orderId(), event.eventId());
-
         } catch (Exception e) {
             log.error("Failed to save outbox event", e);
             throw new RuntimeException("Failed to save outbox event", e);

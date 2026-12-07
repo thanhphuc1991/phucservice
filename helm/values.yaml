@@ -29,3 +29,9 @@ shipmentService:
   image: shipment-service
   port: 8084
   replicas: 1
+
+gatewayService:
+  name: gateway-service
+  image: gateway-service
+  port: 8000
+  replicas: 1

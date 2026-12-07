@@ -30,6 +30,9 @@ spec:
               value: "docker"
             - name: SPRING_KAFKA_BOOTSTRAP_SERVERS
               value: {{ .Values.kafka.bootstrapServers }}
+            # K8s không có Eureka server nên tắt Eureka client
+            - name: EUREKA_CLIENT_ENABLED
+              value: "false"
           readinessProbe:
             httpGet:
               path: /actuator/health

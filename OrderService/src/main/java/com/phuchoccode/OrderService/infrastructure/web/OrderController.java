@@ -3,6 +3,8 @@ package com.phuchoccode.OrderService.infrastructure.web;
 import com.phuchoccode.OrderService.application.service.IdempotentOrderCreationService;
 import com.phuchoccode.OrderService.domain.port.inbound.CreateOrderUseCase;
 import com.phuchoccode.OrderService.request.CreateOrderRequest;
+import io.github.resilience4j.bulkhead.annotation.Bulkhead;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -17,9 +19,15 @@ public class OrderController {
     private final IdempotentOrderCreationService idempotentOrderCreationService;
 
     @PostMapping
-    public ResponseEntity<OrderResponse> createOrder(@RequestHeader("Idempotency-Key") String key, @RequestBody CreateOrderRequest request) {
+    @CircuitBreaker(name = "orderService")
+    @Bulkhead(name = "orderService", type = Bulkhead.Type.SEMAPHORE)
+    public ResponseEntity<OrderResponse> createOrder(
+            @RequestHeader("Idempotency-Key") String key,
+            @RequestBody CreateOrderRequest request) {
+
+        // Chỉ gọi 1 lần: service này đã tạo order bên trong cùng transaction
         var response = idempotentOrderCreationService.create(key, request);
-        var order = createOrderUseCase.createOrder(request);
+
         return ResponseEntity
                 .status(HttpStatus.CREATED)
                 .body(response);
@@ -35,5 +43,11 @@ public class OrderController {
                         order.totalAmount().amount().doubleValue()
                 )))
                 .orElse(ResponseEntity.notFound().build());
+    }
+
+    @GetMapping("/instance")
+    public java.util.Map<String, String> instance() {
+        return java.util.Map.of(
+                "instance", System.getenv().getOrDefault("HOSTNAME", "local"));
     }
 }
